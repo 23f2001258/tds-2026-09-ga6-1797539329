@@ -1,0 +1,83 @@
+# Extraction Instructions & Script for TDS GA6 Q2 ("The chart without a CSV")
+
+## Steps for an Automated Agent
+1. Open the GA6 exam page (`https://exam.sanand.workers.dev/tds-2026-09-ga6`) in an authenticated browser profile (e.g., via Playwright `launch_persistent_context`).
+2. Click "Refresh status" under Question 2 and confirm `/night-chart-status` returns `"active": true`.
+3. Click the "Open your chart" link to open the live chart page in a new tab. Do NOT log or publish the query parameters of the chart link (they contain signed session parameters).
+4. Read the Assignment ID from `Assignment ID: <code>...</code>` and the embedded chart data `const {type,points} = {...};` (or click Week 1 / Week 2 and each date button `D01`–`D12` to load each tooltip PNG).
+5. Decode each 96x33 grayscale PNG (five 5x7 monospaced bitmap digits scaled 3x3 starting at x=3, y=6 with stride 18px) into an exact integer.
+6. Cross-verify every decoded integer against the bar bucket (`round(value / 5000) == bucket`) and visually inspect a rendered contact sheet.
+7. Write `report.json`, `README.md`, and `extract.txt` to a clean git repository (containing no emails, tokens, or sign-in links), push publicly to GitHub, and submit the full commit permalink (`https://github.com/<user>/<repo>/blob/<commit_sha>/report.json`).
+
+## Deterministic Decoder Script (Python + Pillow)
+
+```python
+import base64
+import json
+import re
+import sys
+from io import BytesIO
+from pathlib import Path
+from PIL import Image
+
+FONT_5X7 = {
+    "0": (".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."),
+    "1": ("..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."),
+    "2": (".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####"),
+    "3": ("####.", "....#", "....#", ".###.", "....#", "....#", "####."),
+    "4": ("...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."),
+    "5": ("#####", "#....", "#....", "####.", "....#", "....#", "####."),
+    "6": (".###.", "#....", "#....", "####.", "#...#", "#...#", ".###."),
+    "7": ("#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..."),
+    "8": (".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."),
+    "9": (".###.", "#...#", "#...#", ".####", "....#", "....#", ".###."),
+}
+REV_FONT = {v: k for k, v in FONT_5X7.items()}
+
+
+def decode_png(raw_png: bytes) -> int:
+    im = Image.open(BytesIO(raw_png)).convert("L")
+    assert im.size == (96, 33), f"Unexpected bitmap size: {im.size}"
+    digits = []
+    for d in range(5):
+        x0, y0 = 3 + d * 18, 6
+        grid = []
+        for r in range(7):
+            row = []
+            for c in range(5):
+                block = {
+                    im.getpixel((x0 + c * 3 + dx, y0 + r * 3 + dy))
+                    for dx in range(3)
+                    for dy in range(3)
+                }
+                assert len(block) == 1, f"Non-uniform block at d={d}, r={r}, c={c}"
+                row.append("#" if next(iter(block)) < 128 else ".")
+            grid.append("".join(row))
+        tpl = tuple(grid)
+        assert tpl in REV_FONT, f"Unknown glyph:\n" + "\n".join(grid)
+        digits.append(REV_FONT[tpl])
+    return int("".join(digits))
+
+
+def extract_from_html(html_path: Path) -> dict:
+    html = html_path.read_text(encoding="utf-8")
+    assignment = re.search(r"Assignment ID:\s*<code>([^<]+)</code>", html).group(1)
+    payload = json.loads(
+        re.search(r"const\s*\{type,points\}\s*=\s*(\{.*?\});", html, re.S).group(1)
+    )
+    values = {}
+    for pt in payload["points"]:
+        raw = base64.b64decode(pt["image"].split(",", 1)[1])
+        val = decode_png(raw)
+        assert round(val / 5000) == pt["bucket"], (
+            f"Bucket mismatch for {pt['label']}: {val} vs bucket {pt['bucket']}"
+        )
+        values[pt["label"]] = val
+    return {"assignment": assignment, "values": values}
+
+
+if __name__ == "__main__":
+    report = extract_from_html(Path(sys.argv[1]))
+    Path("report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+```
